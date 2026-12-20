@@ -1,0 +1,249 @@
+name: Release (3-OS Verify + npm OIDC + GitHub Release)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*-rc*'
+      - 'v*.*.*-release*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to validate & publish (e.g. v0.1.0-rc1)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Run full 3-OS verification without publishing'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  parse-tag:
+    name: Parse & validate release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      base_version: ${{ steps.meta.outputs.base_version }}
+      channel: ${{ steps.meta.outputs.channel }}
+      rev: ${{ steps.meta.outputs.rev }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      primary_dist_tag: ${{ steps.meta.outputs.primary_dist_tag }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Validate tag format & package.json alignment
+        id: meta
+        working-directory: repo
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          INPUT_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: |
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const tag = String(process.env.INPUT_TAG || '').trim();
+          const m = /^v([0-9]+\.[0-9]+\.[0-9]+)-(rc|release)([1-9][0-9]*)$/.exec(tag);
+          if (!m) {
+            console.error(`Invalid UnitFlow release tag: "${tag}". Expected v<MAJOR>.<MINOR>.<PATCH>-(rc|release)<REV> (e.g. v0.1.0-rc1 or v0.1.0-release2).`);
+            process.exit(1);
+          }
+          const [, baseVersion, channel, rev] = m;
+          const version = `${baseVersion}-${channel}${rev}`;
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const pkgVer = String(pkg.version || '');
+          const mode = 'single';
+          if (mode === 'single') {
+            if (pkgVer !== version) {
+              console.error(`Version mismatch: tag="${tag}" expects package.json version "${version}", found "${pkgVer}".`);
+              process.exit(1);
+            }
+          } else {
+            const pkgBase = pkgVer.split('-')[0];
+            if (pkgBase !== baseVersion) {
+              console.error(`Base version mismatch: tag="${tag}" expects package.json base "${baseVersion}", found "${pkgVer}".`);
+              process.exit(1);
+            }
+          }
+          const isPrerelease = channel === 'rc' ? 'true' : 'false';
+          const primaryDistTag = channel === 'rc' ? 'next' : 'latest';
+          const dryRun = String(process.env.INPUT_DRY_RUN) === 'true' ? 'true' : 'false';
+          const out = [
+            `tag=${tag}`,
+            `version=${version}`,
+            `base_version=${baseVersion}`,
+            `channel=${channel}`,
+            `rev=${rev}`,
+            `is_prerelease=${isPrerelease}`,
+            `primary_dist_tag=${primaryDistTag}`,
+            `dry_run=${dryRun}`,
+          ].join('\n') + '\n';
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, out);
+          console.log(out);
+          NODE
+
+  verify:
+    name: Verify (${{ matrix.os }})
+    needs: [parse-tag]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Checkout shared unitflow-ui@main resource
+        uses: actions/checkout@v4
+        with:
+          repository: oldcitynight/unitflow-ui
+          ref: main
+          path: unitflow-ui
+          token: ${{ secrets.UNITFLOW_READ_TOKEN || github.token }}
+      - name: Optional fallback checkout of UnitFlowCore@main
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: oldcitynight/UnitFlowCore
+          ref: main
+          path: UnitFlowCore
+          token: ${{ secrets.UNITFLOW_READ_TOKEN || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install Bubblewrap on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --version || true
+      - name: Install dependencies (npm registry with sibling UnitFlowCore fallback)
+        working-directory: repo
+        shell: bash
+        run: |
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { execFileSync } = require('node:child_process');
+          const isWin = process.platform === 'win32';
+          const npmCmd = isWin ? 'npm.cmd' : 'npm';
+          const runNpm = (args, cwd = process.cwd()) =>
+            execFileSync(npmCmd, args, { cwd, stdio: 'inherit', shell: isWin });
+          try {
+            runNpm(['install', '--no-audit', '--no-fund']);
+            console.log('Installed dependencies cleanly from npm registry.');
+          } catch {
+            const coreDir = path.resolve('..', 'UnitFlowCore');
+            if (!fs.existsSync(path.join(coreDir, 'package.json'))) {
+              console.error('npm install failed and sibling UnitFlowCore checkout is unavailable.');
+              process.exit(1);
+            }
+            console.log('Falling back to sibling UnitFlowCore checkout (unitflow-core not yet published at required range).');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const extraDeps = Object.entries({ ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) })
+              .filter(([k]) => k !== 'unitflow-core')
+              .map(([k, v]) => `${k}@${v}`);
+            const packed = execFileSync(npmCmd, ['pack', '--silent'], { cwd: coreDir, encoding: 'utf8', shell: isWin })
+              .trim().split(/\r?\n/).pop();
+            const coreTgz = path.join(coreDir, packed);
+            runNpm(['install', '--no-audit', '--no-fund', '--no-save', '--no-package-lock', coreTgz, ...extraDeps]);
+            fs.rmSync(coreTgz, { force: true });
+          }
+          NODE
+      - name: Embed shared unitflow-ui & run full test suite
+        working-directory: repo
+        shell: bash
+        env:
+          UNITFLOW_UI_DIR: ${{ github.workspace }}/unitflow-ui
+        run: |
+          npm run bundle:ui
+          npm test
+          npm pack --dry-run
+
+  publish:
+    name: Publish npm + GitHub Release
+    needs: [parse-tag, verify]
+    if: ${{ needs.parse-tag.outputs.dry_run != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Checkout shared unitflow-ui@main resource
+        uses: actions/checkout@v4
+        with:
+          repository: oldcitynight/unitflow-ui
+          ref: main
+          path: unitflow-ui
+          token: ${{ secrets.UNITFLOW_READ_TOKEN || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        shell: bash
+        run: |
+          NPM_VER="$(npm --version)"
+          echo "Current npm version: $NPM_VER"
+          node -e '
+            const cur = process.argv[1].split(".").map(Number);
+            const min = [11, 5, 1];
+            for (let i = 0; i < 3; i++) {
+              if ((cur[i] || 0) > min[i]) process.exit(0);
+              if ((cur[i] || 0) < min[i]) process.exit(1);
+            }
+          ' "$NPM_VER" || npm install -g npm@latest
+          echo "Effective npm version: $(npm --version)"
+      - name: Pack self-contained mcp-unitflow tarball (with embedded vendor/unitflow-ui)
+        working-directory: repo
+        shell: bash
+        env:
+          UNITFLOW_UI_DIR: ${{ github.workspace }}/unitflow-ui
+        run: |
+          mkdir -p dist
+          TGZ="$(npm pack --pack-destination dist | tail -n 1)"
+          tar -tzf "dist/$TGZ" | grep -Fx 'package/vendor/unitflow-ui/web/assets.mjs' >/dev/null
+          echo "TGZ=$(pwd)/dist/$TGZ" >> "$GITHUB_ENV"
+          (cd dist && sha256sum "$TGZ" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Publish mcp-unitflow to npm via OIDC Trusted Publishing
+        shell: bash
+        env:
+          NPM_CONFIG_PROVENANCE: ${{ github.event.repository.private == false }}
+          NODE_AUTH_TOKEN: ""
+          VERSION: ${{ needs.parse-tag.outputs.version }}
+          DIST_TAG: ${{ needs.parse-tag.outputs.primary_dist_tag }}
+        run: |
+          if npm view "mcp-unitflow@${VERSION}" version >/dev/null 2>&1; then
+            echo "SKIP: mcp-unitflow@${VERSION} is already published on npm."
+          else
+            npm publish "$TGZ" --access public --tag "$DIST_TAG"
+          fi
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.parse-tag.outputs.tag }}
+          IS_PRE: ${{ needs.parse-tag.outputs.is_prerelease }}
+        run: |
+          PRE_FLAG=()
+          if [ "$IS_PRE" = "true" ]; then PRE_FLAG+=(--prerelease); fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TGZ" repo/dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$TGZ" repo/dist/SHA256SUMS.txt \
+              --target "${{ github.sha }}" \
+              --title "mcp-unitflow $TAG" \
+              --generate-notes \
+              "${PRE_FLAG[@]}"
+          fi

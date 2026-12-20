@@ -1,0 +1,108 @@
+name: CI (3-OS)
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Checkout shared unitflow-ui@main resource
+        uses: actions/checkout@v4
+        with:
+          repository: oldcitynight/unitflow-ui
+          ref: main
+          path: unitflow-ui
+          token: ${{ secrets.UNITFLOW_READ_TOKEN || github.token }}
+      - name: Optional fallback checkout of UnitFlowCore@main
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: oldcitynight/UnitFlowCore
+          ref: main
+          path: UnitFlowCore
+          token: ${{ secrets.UNITFLOW_READ_TOKEN || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install Bubblewrap on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --version || true
+      - name: Install dependencies (npm registry with sibling UnitFlowCore fallback)
+        working-directory: repo
+        shell: bash
+        run: |
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { execFileSync } = require('node:child_process');
+          const isWin = process.platform === 'win32';
+          const npmCmd = isWin ? 'npm.cmd' : 'npm';
+          const runNpm = (args, cwd = process.cwd()) =>
+            execFileSync(npmCmd, args, { cwd, stdio: 'inherit', shell: isWin });
+          try {
+            runNpm(['install', '--no-audit', '--no-fund']);
+            console.log('Installed dependencies cleanly from npm registry.');
+          } catch {
+            const coreDir = path.resolve('..', 'UnitFlowCore');
+            if (!fs.existsSync(path.join(coreDir, 'package.json'))) {
+              console.error('npm install failed and sibling UnitFlowCore checkout is unavailable.');
+              process.exit(1);
+            }
+            console.log('Falling back to sibling UnitFlowCore checkout (unitflow-core not yet published at required range).');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const extraDeps = Object.entries({ ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) })
+              .filter(([k]) => k !== 'unitflow-core')
+              .map(([k, v]) => `${k}@${v}`);
+            const packed = execFileSync(npmCmd, ['pack', '--silent'], { cwd: coreDir, encoding: 'utf8', shell: isWin })
+              .trim().split(/\r?\n/).pop();
+            const coreTgz = path.join(coreDir, packed);
+            runNpm(['install', '--no-audit', '--no-fund', '--no-save', '--no-package-lock', coreTgz, ...extraDeps]);
+            fs.rmSync(coreTgz, { force: true });
+          }
+          NODE
+      - name: Embed shared unitflow-ui resource
+        working-directory: repo
+        shell: bash
+        env:
+          UNITFLOW_UI_DIR: ${{ github.workspace }}/unitflow-ui
+        run: npm run bundle:ui
+      - name: Run mcp-unitflow test suite
+        working-directory: repo
+        shell: bash
+        env:
+          UNITFLOW_UI_DIR: ${{ github.workspace }}/unitflow-ui
+        run: npm test
+      - name: Verify npm pack embeds vendor/unitflow-ui
+        working-directory: repo
+        shell: bash
+        env:
+          UNITFLOW_UI_DIR: ${{ github.workspace }}/unitflow-ui
+        run: |
+          npm pack --dry-run --json --ignore-scripts | node -e '
+            const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"))[0];
+            const uiFiles = (data.files || []).filter(f => f.path.startsWith("vendor/unitflow-ui/"));
+            if (uiFiles.length < 10) throw new Error("Expected embedded vendor/unitflow-ui files in mcp-unitflow pack, found " + uiFiles.length);
+            console.log("Verified embedded vendor/unitflow-ui files:", uiFiles.length);
+          '

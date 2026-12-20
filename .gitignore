@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build & pack artifacts
+dist/
+vendor/
+*.tgz
+
+# Machine-local verification logs & runtime artifacts
+verification/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.tmp
+*.bak
+.DS_Store
+__pycache__/
+
+# Secrets & local environment files
+.env
+.env.*
+*.env
+credentials.json
+auth.json
+tokens.json
+*.key
+*.pem
+*.p12

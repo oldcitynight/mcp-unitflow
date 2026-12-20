@@ -1,0 +1,54 @@
+{
+  "name": "mcp-unitflow",
+  "version": "0.1.0-rc2",
+  "description": "Standard MCP Protocol-Delivery Adapter for UnitFlow (M-Proto: Private Authoritative Sandbox + Unchanged Roles + Independent Agent Entity Handoff)",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "os": [
+    "linux",
+    "win32",
+    "darwin"
+  ],
+  "keywords": [
+    "unitflow",
+    "mcp",
+    "sandbox",
+    "bwrap",
+    "workflow",
+    "audit"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/oldcitynight/mcp-unitflow.git"
+  },
+  "homepage": "https://github.com/oldcitynight/mcp-unitflow#readme",
+  "bugs": {
+    "url": "https://github.com/oldcitynight/mcp-unitflow/issues"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "bin",
+    "src",
+    "vendor",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": "./src/mcp/server.mjs",
+    "./coordinator": "./src/protocol/handoff-coordinator.mjs",
+    "./sandbox": "./src/sandbox/private-workspace.mjs"
+  },
+  "bin": {
+    "mcp-unitflow": "./bin/mcp-unitflow-server.mjs"
+  },
+  "scripts": {
+    "bundle:ui": "node scripts/bundle-ui.mjs",
+    "prepack": "node scripts/bundle-ui.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "unitflow-core": "^0.1.0-rc2"
+  }
+}
